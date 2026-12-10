@@ -6,11 +6,15 @@ import android.view.Surface
 import br.yoofree.app.media.AudioPlayer
 import br.yoofree.app.media.Mp4Muxer
 import br.yoofree.app.media.VideoDecoder
+import br.yoofree.app.ptz.OnvifPtz
 import br.yoofree.app.rtsp.RtspClient
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
 
 /** Junta cliente RTSP + decoder + audio + muxer MP4 numa sessao so. */
 class CameraSession(
@@ -62,6 +66,7 @@ class CameraSession(
 
     fun disconnect() {
         client.stop()
+        ptzExec.shutdownNow()
         stopRecording()
         decoder.stop()
         audio.release()
@@ -76,7 +81,42 @@ class CameraSession(
         if (!enabled) audio.release()
     }
 
-    fun ptz(command: String) = client.sendPtz(command)
+    /**
+     * PTZ. Nessa linha de firmware (Gwell/Yoosee 40.x) o `SET_PARAMETER ptzCmd`
+     * responde 200 e nao move nada; quem move e o ONVIF `ContinuousMove`, que
+     * anda um passo e para sozinho. ONVIF primeiro, RTSP como plano B.
+     */
+    private val ptzOnvif = OnvifPtz(host)
+
+    // Uma thread so: os passos de um botao segurado precisam sair em ordem.
+    // Fila curta com descarte do mais velho evita acumular atraso quando a
+    // camera demora a responder.
+    private val ptzExec = ThreadPoolExecutor(
+        1, 1, 0L, TimeUnit.MILLISECONDS, ArrayBlockingQueue(2),
+        { r -> Thread(r, "ptz-onvif").apply { isDaemon = true } },
+        ThreadPoolExecutor.DiscardOldestPolicy()
+    )
+
+    fun ptz(command: String) {
+        val axes = when (command) {
+            "LEFT" -> -OnvifPtz.PAN_STEP to 0.0
+            "RIGHT" -> OnvifPtz.PAN_STEP to 0.0
+            "UP" -> 0.0 to OnvifPtz.TILT_STEP
+            "DOWN" -> 0.0 to -OnvifPtz.TILT_STEP
+            else -> null
+        }
+        if (axes == null) {
+            // STOP/ZOOM_*: a camera nao tem Stop no ONVIF (derrubaria a conexao)
+            // e nao anuncia zoom no profile; segue pelo caminho antigo.
+            client.sendPtz(command)
+            return
+        }
+        runCatching {
+            ptzExec.execute {
+                if (!ptzOnvif.move(axes.first, axes.second)) client.sendPtz(command)
+            }
+        }
+    }
 
     /** App em segundo plano segura as tentativas de reconexao (bateria). */
     fun setRetryAllowed(allowed: Boolean) = client.setRetryAllowed(allowed)
